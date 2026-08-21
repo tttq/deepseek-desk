@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fs-exec"
+description = "Enables the fs_exec command without any pre-configured scope."
+commands.allow = ["fs_exec"]
+
+[[permission]]
+identifier = "deny-fs-exec"
+description = "Denies the fs_exec command without any pre-configured scope."
+commands.deny = ["fs_exec"]

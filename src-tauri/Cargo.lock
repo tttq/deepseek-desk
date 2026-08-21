@@ -668,6 +668,7 @@ dependencies = [
  "encoding_rs",
  "glob",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

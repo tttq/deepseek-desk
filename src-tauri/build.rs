@@ -8,6 +8,10 @@ fn main() {
                 "set_workspace",
                 "workspace_info",
                 "fs_exec",
+                "abort_exec",
+                "env_info",
+                "read_agent_log",
+                "clear_agent_log",
             ]),
         ),
     )

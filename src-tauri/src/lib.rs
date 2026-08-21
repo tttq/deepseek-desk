@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -48,11 +48,46 @@ const LINK_SCRIPT: &str = r#"
 /// 工作台 UI 注入脚本（悬浮面板 + 指令块扫描执行 + 结果自动回传）
 const WORKSPACE_UI_JS: &str = include_str!("workspace_ui.js");
 
+/* ---------------- IPC 安全令牌 ----------------
+ * 远程页面（chat.deepseek.com）自身也持有 Tauri invoke 权限，
+ * 若其 JS 被 XSS 注入可直接调用 fs_exec 任意执行命令。
+ * 启动时生成随机 token，仅通过初始化脚本交给注入的workspace_ui.js
+ * （读取后立即删除全局属性），所有敏感命令校验 token 才放行。
+ */
+
+static IPC_TOKEN: OnceLock<String> = OnceLock::new();
+
+fn gen_token() -> &'static str {
+    IPC_TOKEN.get_or_init(|| {
+        // RandomState 每进程随机种子（SipHash），无需额外依赖即可得到随机串
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        h.write_u64(now);
+        h.write(&std::process::id().to_le_bytes());
+        format!("{:016x}", h.finish())
+    })
+}
+
+fn verify_token(token: &str) -> Result<(), String> {
+    match IPC_TOKEN.get() {
+        Some(t) if t == token => Ok(()),
+        _ => Err("无效调用来源（token 校验失败）".to_string()),
+    }
+}
+
 /* ---------------- 工作区状态 ---------------- */
 
 #[derive(Default)]
 struct WorkspaceState {
     root: Mutex<Option<PathBuf>>,
+    /// 正在执行的命令 pid（供「中止」用）
+    running_pid: Mutex<Option<u32>>,
+    /// 环境信息缓存（10 分钟）
+    env_cache: Mutex<Option<(std::time::Instant, EnvInfo)>>,
 }
 
 fn get_root(state: &WorkspaceState) -> Result<PathBuf, String> {
@@ -151,6 +186,115 @@ struct SearchHit {
     path: String,
     line: usize,
     text: String,
+}
+
+/* ---------------- 环境信息 / 审计日志 ---------------- */
+
+#[derive(Serialize, Clone)]
+struct ToolFound {
+    name: String,
+    found: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct EnvInfo {
+    os: String,
+    arch: String,
+    tools: Vec<ToolFound>,
+}
+
+/// 审计日志行（JSON Lines，落盘到 app_data_dir/logs/agent.log）
+#[derive(Serialize, Deserialize)]
+struct LogLine {
+    t: u64, // 毫秒时间戳
+    op: String,
+    ok: bool,
+    detail: String,
+}
+
+/// 审计日志路径（目录不存在则创建）
+fn audit_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("logs");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("agent.log"))
+}
+
+/// 追加一条审计日志（超过 2MB 轮转为 agent.old.log 保留一份）
+fn audit(app: &tauri::AppHandle, op: &str, ok: bool, detail: &str) {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let line = serde_json::json!({ "t": t, "op": op, "ok": ok, "detail": detail });
+    let Ok(p) = audit_path(app) else { return };
+    if let Ok(md) = fs::metadata(&p) {
+        if md.len() > 2_000_000 {
+            let _ = fs::rename(&p, p.with_extension("old.log"));
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// 审计用操作描述（不含文件内容）
+fn op_desc(op: &Op) -> String {
+    match op {
+        Op::List { path } => format!("list {}", path.clone().unwrap_or_else(|| ".".into())),
+        Op::Read { path } => format!("read {path}"),
+        Op::Write { path, .. } => format!("write {path}"),
+        Op::Append { path, .. } => format!("append {path}"),
+        Op::Mkdir { path } => format!("mkdir {path}"),
+        Op::Delete { path } => format!("delete {path}"),
+        Op::Rename { path, to } => format!("rename {path} -> {to}"),
+        Op::Search { path, query, .. } => {
+            format!("search \"{query}\" in {}", path.clone().unwrap_or_else(|| ".".into()))
+        }
+        Op::Copy { path, to } => format!("copy {path} -> {to}"),
+        Op::Edit { path, .. } => format!("edit {path}"),
+        Op::Info { path } => format!("info {path}"),
+        Op::Exec { cmd, .. } => format!("exec {cmd}"),
+        Op::Tree { path, .. } => format!("tree {}", path.clone().unwrap_or_else(|| ".".into())),
+    }
+}
+
+/// 审计用结果摘要
+fn outcome_detail(o: &OpOutcome) -> String {
+    match o {
+        OpOutcome::Done { detail } => detail.clone(),
+        OpOutcome::Read { size, .. } => format!("已读取 {size} 字节"),
+        OpOutcome::List { entries } => format!("{} 项", entries.len()),
+        OpOutcome::Search { hits, .. } => format!("{} 处匹配", hits.len()),
+        OpOutcome::Info { is_dir, size, .. } => {
+            format!("{} {} 字节", if *is_dir { "目录" } else { "文件" }, size)
+        }
+        OpOutcome::Exec { code, stdout, timed_out, .. } => {
+            let s: String = stdout.chars().take(200).collect();
+            format!("exit={code:?} timed_out={timed_out} out={s}")
+        }
+        OpOutcome::Tree { lines, .. } => format!("{} 行", lines.len()),
+    }
+}
+
+/// 探测命令是否存在于 PATH（CREATE_NO_WINDOW 防黑框）
+fn which_tool(name: &str) -> bool {
+    let mut c = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(format!("/C where {name} >nul 2>nul"));
+        c.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        c.args(["-c", &format!("command -v {name}")]);
+    }
+    matches!(c.output(), Ok(o) if o.status.success())
 }
 
 fn is_ignored_name(name: &str) -> bool {
@@ -284,7 +428,9 @@ fn decode_text(bytes: &[u8]) -> String {
 /// - 超时默认 60s（timeout_ms 可调，上限 600s），超时强制终止
 /// - stdout/stderr 各截断至 64KB
 /// - 子进程管道由独立线程读取，避免输出量大时管道阻塞卡死
-fn exec_cmd(cwd: &Path, cmd: &str, timeout_ms: Option<u64>) -> Result<OpOutcome, String> {
+/// - 运行期间把 pid 记入 state，供「中止」命令杀进程树
+/// - CREATE_NO_WINDOW：GUI 子系统下 spawn 控制台程序不闪黑框
+fn exec_cmd(cwd: &Path, cmd: &str, timeout_ms: Option<u64>, st: &WorkspaceState) -> Result<OpOutcome, String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -301,6 +447,7 @@ fn exec_cmd(cwd: &Path, cmd: &str, timeout_ms: Option<u64>) -> Result<OpOutcome,
         // raw_arg 避免 Rust 自动加引号破坏 cmd 的重定向/管道等语法
         use std::os::windows::process::CommandExt;
         prog.raw_arg(format!("/C {cmd}"));
+        prog.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     #[cfg(not(windows))]
     {
@@ -313,6 +460,7 @@ fn exec_cmd(cwd: &Path, cmd: &str, timeout_ms: Option<u64>) -> Result<OpOutcome,
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动命令失败：{e}"))?;
+    *st.running_pid.lock().unwrap() = Some(child.id());
 
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
@@ -337,25 +485,29 @@ fn exec_cmd(cwd: &Path, cmd: &str, timeout_ms: Option<u64>) -> Result<OpOutcome,
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let mut code: Option<i32> = None;
-    loop {
+    let wait_err = loop {
         match child.try_wait() {
-            Ok(Some(st)) => {
-                code = st.code();
-                break;
+            Ok(Some(status)) => {
+                code = status.code();
+                break None;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
-                    if let Ok(st) = child.wait() {
-                        code = st.code();
+                    if let Ok(status) = child.wait() {
+                        code = status.code();
                     }
-                    break;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(e) => return Err(format!("等待命令失败：{e}")),
+            Err(e) => break Some(format!("等待命令失败：{e}")),
         }
+    };
+    *st.running_pid.lock().unwrap() = None;
+    if let Some(e) = wait_err {
+        return Err(e);
     }
 
     // 收集输出（给 3 秒冲刷时间，避免被终止进程的孤儿子进程占住管道导致卡死）
@@ -496,7 +648,9 @@ fn exec_tree(root: &Path, base: &Path, max_entries: usize) -> Result<OpOutcome, 
 async fn pick_workspace(
     app: tauri::AppHandle,
     state: State<'_, WorkspaceState>,
+    token: String,
 ) -> Result<Option<String>, String> {
+    verify_token(&token)?;
     use tauri_plugin_dialog::DialogExt;
     let picked = app.dialog().file().blocking_pick_folder();
     match picked {
@@ -515,7 +669,8 @@ async fn pick_workspace(
 
 /// 直接设置工作目录（用于启动时从 localStorage 恢复）
 #[tauri::command]
-fn set_workspace(path: String, state: State<WorkspaceState>) -> Result<String, String> {
+fn set_workspace(path: String, state: State<WorkspaceState>, token: String) -> Result<String, String> {
+    verify_token(&token)?;
     let p = PathBuf::from(&path);
     if !p.is_dir() {
         return Err(format!("目录不存在：{path}"));
@@ -527,15 +682,23 @@ fn set_workspace(path: String, state: State<WorkspaceState>) -> Result<String, S
 
 /// 查询当前工作目录
 #[tauri::command]
-fn workspace_info(state: State<WorkspaceState>) -> Option<String> {
-    state.root.lock().unwrap().as_ref().map(|p| display(p))
+fn workspace_info(state: State<WorkspaceState>, token: String) -> Result<Option<String>, String> {
+    verify_token(&token)?;
+    Ok(state.root.lock().unwrap().as_ref().map(|p| display(p)))
 }
 
-/// 执行一条工作台文件操作（沙箱限制在工作目录内）
+/// 执行一条工作台文件操作（沙箱限制在工作目录内），全量审计落盘
 #[tauri::command]
-async fn fs_exec(op: Op, state: State<'_, WorkspaceState>) -> Result<OpOutcome, String> {
+async fn fs_exec(
+    app: tauri::AppHandle,
+    state: State<'_, WorkspaceState>,
+    op: Op,
+    token: String,
+) -> Result<OpOutcome, String> {
+    verify_token(&token)?;
     let root = get_root(&state)?;
-    match op {
+    let desc = op_desc(&op);
+    let result = match op {
         Op::List { path } => {
             let p = safe_join(&root, path.as_deref().unwrap_or("."))?;
             exec_list(&p, &root)
@@ -547,32 +710,34 @@ async fn fs_exec(op: Op, state: State<'_, WorkspaceState>) -> Result<OpOutcome, 
         Op::Write { path, content } => {
             let p = safe_join(&root, &path)?;
             if p == root {
-                return Err("不能覆写工作目录本身".to_string());
+                Err("不能覆写工作目录本身".to_string())
+            } else {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let n = content.len();
+                fs::write(&p, content.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
+                Ok(OpOutcome::Done { detail: format!("已写入 {n} 字节") })
             }
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let n = content.len();
-            fs::write(&p, content.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
-            Ok(OpOutcome::Done { detail: format!("已写入 {n} 字节") })
         }
         Op::Append { path, content } => {
             let p = safe_join(&root, &path)?;
             if p == root {
-                return Err("目标不能是工作目录本身".to_string());
+                Err("目标不能是工作目录本身".to_string())
+            } else {
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let n = content.len();
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .map_err(|e| format!("打开失败：{e}"))?;
+                f.write_all(content.as_bytes())
+                    .map_err(|e| format!("追加失败：{e}"))?;
+                Ok(OpOutcome::Done { detail: format!("已追加 {n} 字节") })
             }
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let n = content.len();
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .map_err(|e| format!("打开失败：{e}"))?;
-            f.write_all(content.as_bytes())
-                .map_err(|e| format!("追加失败：{e}"))?;
-            Ok(OpOutcome::Done { detail: format!("已追加 {n} 字节") })
         }
         Op::Mkdir { path } => {
             let p = safe_join(&root, &path)?;
@@ -582,32 +747,32 @@ async fn fs_exec(op: Op, state: State<'_, WorkspaceState>) -> Result<OpOutcome, 
         Op::Delete { path } => {
             let p = safe_join(&root, &path)?;
             if p == root {
-                return Err("不能删除工作目录本身".to_string());
-            }
-            if !p.exists() {
-                return Err("文件不存在".to_string());
-            }
-            if p.is_dir() {
-                fs::remove_dir_all(&p).map_err(|e| format!("删除目录失败：{e}"))?;
+                Err("不能删除工作目录本身".to_string())
+            } else if !p.exists() {
+                Err("文件不存在".to_string())
             } else {
-                fs::remove_file(&p).map_err(|e| format!("删除失败：{e}"))?;
+                if p.is_dir() {
+                    fs::remove_dir_all(&p).map_err(|e| format!("删除目录失败：{e}"))?;
+                } else {
+                    fs::remove_file(&p).map_err(|e| format!("删除失败：{e}"))?;
+                }
+                Ok(OpOutcome::Done { detail: "已删除".to_string() })
             }
-            Ok(OpOutcome::Done { detail: "已删除".to_string() })
         }
         Op::Rename { path, to } => {
             let from = safe_join(&root, &path)?;
             let dest = safe_join(&root, &to)?;
             if dest == root {
-                return Err("目标不能是工作目录本身".to_string());
+                Err("目标不能是工作目录本身".to_string())
+            } else if !from.exists() {
+                Err("源文件不存在".to_string())
+            } else {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                fs::rename(&from, &dest).map_err(|e| format!("重命名失败：{e}"))?;
+                Ok(OpOutcome::Done { detail: format!("已重命名为 {to}") })
             }
-            if !from.exists() {
-                return Err("源文件不存在".to_string());
-            }
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::rename(&from, &dest).map_err(|e| format!("重命名失败：{e}"))?;
-            Ok(OpOutcome::Done { detail: format!("已重命名为 {to}") })
         }
         Op::Search { path, query, glob } => {
             let base = safe_join(&root, path.as_deref().unwrap_or("."))?;
@@ -617,20 +782,21 @@ async fn fs_exec(op: Op, state: State<'_, WorkspaceState>) -> Result<OpOutcome, 
             let src = safe_join(&root, &path)?;
             let dst = safe_join(&root, &to)?;
             if !src.exists() {
-                return Err("源不存在".to_string());
+                Err("源不存在".to_string())
+            } else if dst == root {
+                Err("目标不能是工作目录本身".to_string())
+            } else {
+                copy_recursive(&src, &dst)?;
+                Ok(OpOutcome::Done { detail: "已复制".to_string() })
             }
-            if dst == root {
-                return Err("目标不能是工作目录本身".to_string());
-            }
-            copy_recursive(&src, &dst)?;
-            Ok(OpOutcome::Done { detail: "已复制".to_string() })
         }
         Op::Edit { path, find, replace, all } => {
             let p = safe_join(&root, &path)?;
             if p == root {
-                return Err("目标不能是工作目录本身".to_string());
+                Err("目标不能是工作目录本身".to_string())
+            } else {
+                exec_edit(&p, &find, &replace, all.unwrap_or(false))
             }
-            exec_edit(&p, &find, &replace, all.unwrap_or(false))
         }
         Op::Info { path } => {
             let p = safe_join(&root, &path)?;
@@ -639,16 +805,103 @@ async fn fs_exec(op: Op, state: State<'_, WorkspaceState>) -> Result<OpOutcome, 
         Op::Exec { cmd, timeout_ms } => {
             // 命令以工作目录为 cwd；canonicalize 产生的 \\?\ 前缀对 CreateProcess 不友好，去掉
             let cwd = PathBuf::from(display(&root));
-            exec_cmd(&cwd, &cmd, timeout_ms)
+            exec_cmd(&cwd, &cmd, timeout_ms, &state)
         }
         Op::Tree { path, max_entries } => {
             let base = safe_join(&root, path.as_deref().unwrap_or("."))?;
             if !base.is_dir() {
-                return Err("tree 的 path 必须是目录".to_string());
+                Err("tree 的 path 必须是目录".to_string())
+            } else {
+                exec_tree(&root, &base, max_entries.unwrap_or(400).min(2000))
             }
-            exec_tree(&root, &base, max_entries.unwrap_or(400).min(2000))
+        }
+    };
+    match &result {
+        Ok(o) => audit(&app, &desc, true, &outcome_detail(o)),
+        Err(e) => audit(&app, &desc, false, e),
+    }
+    result
+}
+
+/// 中止当前正在执行的命令（taskkill /T 杀整棵进程树）
+#[tauri::command]
+fn abort_exec(state: State<WorkspaceState>, token: String) -> Result<String, String> {
+    verify_token(&token)?;
+    let pid = state.running_pid.lock().unwrap().take();
+    match pid {
+        Some(p) => {
+            let mut c = std::process::Command::new("taskkill");
+            c.args(["/PID", &p.to_string(), "/T", "/F"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            match c.output() {
+                Ok(o) if o.status.success() => Ok(format!("已终止进程 {p} 及其子进程")),
+                Ok(o) => Err(format!(
+                    "终止失败：{}",
+                    decode_text(&o.stderr).trim()
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        None => Ok("当前没有正在执行的命令".to_string()),
+    }
+}
+
+/// 环境信息（OS / 架构 / PATH 中可用工具），缓存 10 分钟
+#[tauri::command]
+async fn env_info(state: State<'_, WorkspaceState>, token: String) -> Result<EnvInfo, String> {
+    verify_token(&token)?;
+    if let Some((at, info)) = state.env_cache.lock().unwrap().clone() {
+        if at.elapsed().as_secs() < 600 {
+            return Ok(info);
         }
     }
+    let names = [
+        "python", "node", "pnpm", "npm", "git", "cargo", "rustc", "java", "go", "dotnet", "uv",
+        "pip",
+    ];
+    let tools = names
+        .iter()
+        .map(|&n| ToolFound { name: n.into(), found: which_tool(n) })
+        .collect();
+    let info = EnvInfo {
+        os: std::env::var("OS").unwrap_or_else(|_| "Windows".into()),
+        arch: std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default(),
+        tools,
+    };
+    *state.env_cache.lock().unwrap() = Some((std::time::Instant::now(), info.clone()));
+    Ok(info)
+}
+
+/// 读取审计日志尾部（最新在前，最多 200 条）
+#[tauri::command]
+fn read_agent_log(app: tauri::AppHandle, token: String) -> Result<Vec<LogLine>, String> {
+    verify_token(&token)?;
+    let p = audit_path(&app)?;
+    if !p.exists() {
+        return Ok(vec![]);
+    }
+    let content = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+    let mut lines = Vec::new();
+    for l in content.lines().rev().take(200) {
+        if let Ok(v) = serde_json::from_str::<LogLine>(l) {
+            lines.push(v);
+        }
+    }
+    Ok(lines)
+}
+
+/// 清空审计日志
+#[tauri::command]
+fn clear_agent_log(app: tauri::AppHandle, token: String) -> Result<(), String> {
+    verify_token(&token)?;
+    let p = audit_path(&app)?;
+    let _ = fs::remove_file(&p);
+    let _ = fs::remove_file(p.with_extension("old.log"));
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -661,9 +914,15 @@ pub fn run() {
             pick_workspace,
             set_workspace,
             workspace_info,
-            fs_exec
+            fs_exec,
+            abort_exec,
+            env_info,
+            read_agent_log,
+            clear_agent_log
         ])
         .setup(|app| {
+            // IPC 安全令牌：先于工作台脚本注入，脚本启动后立即读取并删除全局属性
+            let token_script = format!("window.__DS_T__={:?};", gen_token());
             tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -676,6 +935,7 @@ pub fn run() {
             // 关闭 Tauri 默认的拖拽拦截，让网页自身的文件拖拽上传（如发送图片）正常工作
             .disable_drag_drop_handler()
             .initialization_script(LINK_SCRIPT)
+            .initialization_script(token_script)
             .initialization_script(WORKSPACE_UI_JS)
             .build()?;
             Ok(())

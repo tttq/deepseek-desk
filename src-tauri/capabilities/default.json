@@ -11,6 +11,10 @@
     "allow-pick-workspace",
     "allow-set-workspace",
     "allow-workspace-info",
-    "allow-fs-exec"
+    "allow-fs-exec",
+    "allow-abort-exec",
+    "allow-env-info",
+    "allow-read-agent-log",
+    "allow-clear-agent-log"
   ]
 }

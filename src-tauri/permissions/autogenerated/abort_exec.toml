@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-abort-exec"
+description = "Enables the abort_exec command without any pre-configured scope."
+commands.allow = ["abort_exec"]
+
+[[permission]]
+identifier = "deny-abort-exec"
+description = "Denies the abort_exec command without any pre-configured scope."
+commands.deny = ["abort_exec"]

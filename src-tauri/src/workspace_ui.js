@@ -15,11 +15,26 @@
   try { invoke = window.__TAURI__.core.invoke; } catch (e) {}
   if (!invoke) return;
 
+  /* IPC 安全令牌：Rust 启动时经初始化脚本注入，读取后立即删除全局属性，
+   * 远程页面自身的 JS 无法再拿到，从而无法直接调用 fs_exec 等敏感命令 */
+  var TOKEN = '';
+  try {
+    TOKEN = window.__DS_T__ || '';
+    delete window.__DS_T__;
+  } catch (e) {}
+  // 统一带 token 的调用封装
+  function ipc(name, args) {
+    args = args || {};
+    args.token = TOKEN;
+    return invoke(name, args);
+  }
+
   /* ---------- 常量与状态 ---------- */
   var LS = {
     pos: 'dsw_pos', ws: 'dsw_ws', auto: 'dsw_auto', confirm: 'dsw_confirm',
     collapsed: 'dsw_collapsed', filesOpen: 'dsw_files_open',
-    confirmExec: 'dsw_confirm_exec', workMode: 'dsw_workmode'
+    confirmExec: 'dsw_confirm_exec', workMode: 'dsw_workmode',
+    preview: 'dsw_preview'
   };
   function lsGet(k, d) { try { var v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
@@ -30,8 +45,20 @@
     confirmDanger: lsGet(LS.confirm, '1') === '1',
     confirmExec: lsGet(LS.confirmExec, '0') === '1',
     workMode: lsGet(LS.workMode, '0') === '1', // 工作模式总开关：开启期间 AI 指令块始终自动执行
+    previewWrite: lsGet(LS.preview, '1') === '1', // write/edit 覆盖已有文件前弹 diff 预览
     sending: false
   };
+
+  /* ---------- Agent 自动续行状态 ----------
+   * 问题：执行结果回传后，AI 若只回复文字不含指令块，循环就断了。
+   * 方案：网络层拦截 AI 流式响应 → 检测指令块 → 无指令块时自动催促继续。
+   */
+  var agentRound = 0;          // 当前续行轮数（有指令块时归零，无指令块时递增）
+  var MAX_ROUNDS = 30;         // 最大连续续行轮数（防无限循环）
+  var awaitAI = false;        // 正在等待 AI 响应（已发送消息，等待回复）
+  var streamCmdCount = 0;     // 本轮流式响应中检测到的指令块数
+  var awaitFallback = null;   // stop 按钮兜底定时器（fetch 拦截失败时用）
+  var awaitCheck = null;      // 响应结束后等 DOM 扫描的延迟定时器
 
   /* ---------- 工具 ---------- */
   function esc(s) {
@@ -123,7 +150,23 @@
     '.ds-at-tree{flex:none;font-size:10px;color:var(--text2,#74767c);border:1px solid var(--border,#e4e6eb);border-radius:5px;padding:1px 6px;cursor:pointer;background:var(--bg,#fff);margin-left:4px}',
     '.ds-at-tree:hover{color:var(--blue,#4d6bfe);border-color:var(--blue,#4d6bfe)}',
     '.ds-at-foot{padding:4px 10px;background:var(--bg2,#f6f7f9);color:var(--text2,#74767c);font-size:10px;border-top:1px solid var(--border,#e4e6eb)}',
-    '.ds-at-empty{padding:10px;color:var(--text2,#74767c)}'
+    '.ds-at-empty{padding:10px;color:var(--text2,#74767c)}',
+    /* diff 预览：旧红新绿 */
+    '.dsw-diff{margin:6px 0;border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:220px;background:var(--bg2);font:11px/1.5 Consolas,"Courier New",monospace;white-space:pre;word-break:break-all}',
+    '.dsw-diff .del{color:var(--err);display:block;padding:0 8px}',
+    '.dsw-diff .add{color:var(--ok);display:block;padding:0 8px}',
+    '.dsw-diff .cut{color:var(--text2);display:block;padding:0 8px;font-style:italic}',
+    /* 历史记录覆盖层 */
+    '#ds-history{position:fixed;inset:0;z-index:2147483200;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;font:12px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}',
+    '.dsw-hcard{--bg:#fff;--bg2:#f6f7f9;--border:#e4e6eb;--text:#26272a;--text2:#74767c;--blue:#4d6bfe;--err:#d93a3f;--ok:#177a4d;width:560px;max-width:92vw;max-height:72vh;background:var(--bg);border:1px solid var(--border);border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 12px 48px rgba(31,35,41,.22)}',
+    '.dsw-hcard.dark{--bg:#1f2023;--bg2:#18191c;--border:#333539;--text:#e4e5e7;--text2:#9a9ca1;--blue:#5d7bff;--err:#f0716f;--ok:#57c288}',
+    '.dsw-hcard .dsw-hhead{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);font-weight:600;color:var(--text)}',
+    '.dsw-hcard .dsw-hhead .sp{flex:1}',
+    '.dsw-hlist{flex:1;overflow:auto;padding:8px 10px}',
+    '.dsw-hitem{padding:6px 8px;border-radius:8px;margin-bottom:4px;background:var(--bg2);color:var(--text);word-break:break-all;font-size:11px}',
+    '.dsw-hitem .ht{color:var(--text2);font-size:10px;margin-right:6px;font-variant-numeric:tabular-nums}',
+    '.dsw-hitem.ok .st{color:var(--ok)}',
+    '.dsw-hitem.err .st{color:var(--err)}'
   ].join('');
 
   /* ---------- 日志 ---------- */
@@ -319,8 +362,16 @@
     ownSentTexts.push(text);
     if (ownSentTexts.length > 12) ownSentTexts.shift();
     state.sending = true;
+    // 兜底：异常路径导致回调未执行时，30 秒后强制复位，避免自动回传永久失效
+    var guard = setTimeout(function () {
+      if (state.sending) {
+        state.sending = false;
+        log('err', '发送状态超时已自动复位（若消息未发出请手动发送）');
+      }
+    }, 30000);
     setTimeout(function () {
       doSend(function (ok) {
+        clearTimeout(guard);
         state.sending = false;
         if (ok) {
           log('ok', '已发送：' + (label || String(text).slice(0, 30) + '…'));
@@ -362,7 +413,7 @@
   function atListDir(dir) {
     var c = atCache[dir];
     if (c && Date.now() - c.t < 5000) return Promise.resolve(c.entries);
-    return invoke('fs_exec', { op: { op: 'list', path: dir || '.' } }).then(function (r) {
+    return ipc('fs_exec', { op: { op: 'list', path: dir || '.' } }).then(function (r) {
       var es = (r && r.entries) || [];
       atCache[dir] = { t: Date.now(), entries: es };
       return es;
@@ -537,13 +588,13 @@
     atClose();
     if (!entry) return;
     if (entry.is_dir) {
-      invoke('fs_exec', { op: { op: 'tree', path: entry.path, max_entries: 300 } }).then(function (r) {
+      ipc('fs_exec', { op: { op: 'tree', path: entry.path, max_entries: 300 } }).then(function (r) {
         var lines = (r && r.lines) || [];
         var body = lines.join('\n') + ((r && r.truncated) ? '\n…(已截断)' : '');
         atInsert(entry.path + '/', '目录结构', body);
       }, function (e) { log('err', '读取目录失败：' + strErr(e)); });
     } else {
-      invoke('fs_exec', { op: { op: 'read', path: entry.path } }).then(function (r) {
+      ipc('fs_exec', { op: { op: 'read', path: entry.path } }).then(function (r) {
         var t = (r && r.text) || '';
         if (!t) t = '（空文件）';
         if (r && r.truncated) t += '\n…(文件过大，已截断)';
@@ -589,10 +640,20 @@
   }
 
   /* ---------- 工作模式提示词（Agent / function call 协议） ---------- */
-  function buildPrompt(ws) {
-    return [
+  function buildPrompt(ws, env) {
+    var lines = [
       '【工作模式启用】你现在是一个运行在我电脑上的 Agent，已获授权直接操作本地工作目录：',
-      ws,
+      ws
+    ];
+    if (env) {
+      var found = [], miss = [];
+      (env.tools || []).forEach(function (t) { (t.found ? found : miss).push(t.name); });
+      lines.push('运行环境：' + (env.os || '') + ' ' + (env.arch || '') +
+        '；已装工具：' + (found.join(' ') || '无') +
+        (miss.length ? '；未装：' + miss.join(' ') : '') +
+        '（未列出的工具不确定，需要时先用 where 探测）');
+    }
+    lines.push(
       '',
       '你的工具调用机制（function call）：需要调用工具时，在回复中输出 workspace 代码块（JSON），代码块之外正常用中文说明你的思路和计划：',
       '',
@@ -632,8 +693,164 @@
       '8. 我发消息时可能用 @ 引用工作目录中的文件/文件夹，其内容会以【@路径】+ 代码块形式附在消息末尾，请结合它们工作',
       '',
       '现在请查看根目录内容，简要说明这个文件夹的结构，然后等待我的任务指令。'
-    ].join('\n');
+    );
+    return lines.join('\n');
   }
+
+  /* ---------- 网络拦截：实时捕获 AI 流式响应 ----------
+   * override window.fetch：当检测到 chat/completion 请求时，clone 响应并
+   * 读取流式 body，解析 SSE 事件提取 content，累积后在流结束时检测 workspace 指令块。
+   * 这样不依赖 DOM 渲染，能可靠判断"AI 回复中是否有指令块"，驱动自动续行。
+   */
+  function installFetchHook() {
+    if (window.__DS_FETCH_HOOKED__) return;
+    window.__DS_FETCH_HOOKED__ = true;
+    var origFetch = window.fetch;
+    window.fetch = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      var p = origFetch.apply(this, arguments);
+      // 只在工作模式下、且是聊天请求时拦截
+      if (state.workMode && url.indexOf('chat') >= 0) {
+        p.then(function (resp) {
+          try {
+            var cloned = resp.clone();
+            readResponseStream(cloned.body);
+          } catch (e) {}
+        }, function () {});
+      }
+      return p;
+    };
+  }
+
+  // 读取流式响应 body：解析 SSE data 行，提取 content 文本
+  function readResponseStream(body) {
+    if (!body || !body.getReader) return;
+    var reader;
+    try { reader = body.getReader(); } catch (e) { return; }
+    var decoder = new TextDecoder();
+    var rawBuf = '';       // 未解析的原始文本缓冲
+    var contentBuf = '';   // 累积的 AI 回复内容
+
+    function pump() {
+      reader.read().then(function (r) {
+        if (r.done) { onStreamDone(contentBuf); return; }
+        rawBuf += decoder.decode(r.value, { stream: true });
+        // 按行拆分 SSE 事件
+        var idx;
+        while ((idx = rawBuf.indexOf('\n')) >= 0) {
+          var line = rawBuf.slice(0, idx).trim();
+          rawBuf = rawBuf.slice(idx + 1);
+          if (line.indexOf('data:') !== 0) continue;
+          var data = line.slice(5).trim();
+          if (data === '[DONE]' || !data) continue;
+          try {
+            var j = JSON.parse(data);
+            // 兼容常见 SSE 字段路径
+            var c = '';
+            if (j.choices && j.choices[0]) {
+              var ch = j.choices[0];
+              c = (ch.delta && ch.delta.content) ||
+                  (ch.message && ch.message.content) || '';
+            } else if (j.content) {
+              c = j.content;
+            } else if (j.delta && j.delta.content) {
+              c = j.delta.content;
+            }
+            if (c) contentBuf += c;
+          } catch (e) {}
+        }
+        pump();
+      }).catch(function () { onStreamDone(contentBuf); });
+    }
+    pump();
+  }
+
+  // 流式响应结束：解析累积内容中的 workspace 指令块
+  function onStreamDone(content) {
+    if (!awaitAI) return; // 不在等待状态，忽略
+    clearInterval(awaitFallback); // 取消 stop 按钮兜底
+    var re = /```workspace\s*\n([\s\S]*?)```/g;
+    var m, count = 0;
+    while ((m = re.exec(content)) !== null) {
+      try {
+        var j = JSON.parse(m[1].trim());
+        if (j && Array.isArray(j.ops)) count++;
+      } catch (e) {}
+    }
+    streamCmdCount = count;
+    log('info', '流式响应已接收（检测到 ' + count + ' 个指令块）');
+    // 等 4 秒让 DOM 扫描执行完，再决定是否续行
+    scheduleContinueCheck();
+  }
+
+  /* ---------- 自动续行：AI 无指令块时自动催促继续 ---------- */
+  // 发送消息后调用，开始等待 AI 响应
+  function startAwaitAI() {
+    clearInterval(awaitFallback);
+    clearTimeout(awaitCheck);
+    awaitAI = true;
+    streamCmdCount = 0;
+    // 兜底：fetch 拦截可能因 API 变更失效，用 stop 按钮检测 AI 生成状态
+    var started = false, waited = 0;
+    awaitFallback = setInterval(function () {
+      if (!state.workMode || !awaitAI) { clearInterval(awaitFallback); return; }
+      var gen = !!findStopButton();
+      if (gen) started = true;
+      if (started && !gen) {
+        // AI 生成完毕
+        clearInterval(awaitFallback);
+        log('info', '检测到 AI 生成完毕（stop 按钮消失）');
+        scheduleContinueCheck();
+      }
+      waited += 1000;
+      if (waited > 120000) {
+        // 2 分钟超时（可能 AI 未响应或发送失败）
+        clearInterval(awaitFallback);
+        scheduleContinueCheck();
+      }
+    }, 1000);
+  }
+
+  // 响应结束后延迟检查：看 DOM 扫描是否已找到指令块
+  function scheduleContinueCheck() {
+    clearTimeout(awaitCheck);
+    awaitCheck = setTimeout(function () {
+      if (!awaitAI) return; // 已被新一轮 startAwaitAI 重置
+      awaitAI = false;
+      checkContinue();
+    }, 4000);
+  }
+
+  // 检查是否需要自动续行
+  function checkContinue() {
+    if (!state.workMode) return;
+    // 有指令块 → DOM 扫描会执行，重置轮次
+    if (streamCmdCount > 0) {
+      agentRound = 0;
+      return;
+    }
+    // 无指令块 → 自动续行
+    agentRound++;
+    if (agentRound > MAX_ROUNDS) {
+      log('info', '已达最大续行轮数（' + MAX_ROUNDS + '），Agent 循环停止。可手动发送新指令继续。');
+      return;
+    }
+    log('info', 'AI 回复中未检测到指令块，自动续行（第 ' + agentRound + ' 轮）');
+    var msg = '请继续推进任务。如果任务已完成，请明确总结你做了什么；如果还有未完成的步骤，请继续执行下一步。';
+    if (sendMessage(msg, '自动续行')) {
+      startAwaitAI();
+    }
+  }
+
+  // 停止自动续行（工作模式关闭时调用）
+  function stopAwaitAI() {
+    clearInterval(awaitFallback);
+    clearTimeout(awaitCheck);
+    awaitAI = false;
+    streamCmdCount = 0;
+    agentRound = 0;
+  }
+
 
   /* ---------- 指令块扫描 ---------- */
   var seenEls = new WeakSet();
@@ -641,14 +858,25 @@
   var ownSentTexts = [];    // 工作台自己发送过的消息文本（用于排除回显中的示例指令块）
   var scanTimer = null;
 
-  function parseOpsBlock(pre) {
+  // 分类代码块：null=无关；{code, ops}=有效指令块；{code, bad, err}=疑似指令块但 JSON 坏
+  function classifyBlock(pre) {
     var code = pre.querySelector('code') || pre;
     var t = (code.textContent || '').trim();
-    if (t.indexOf('{"ops"') !== 0 && t.indexOf('{ "ops"') !== 0) return null;
+    if (!t) return null;
+    var cls = String(code.className || '');
+    var looksLike = cls.indexOf('workspace') >= 0 ||
+      (t.charAt(0) === '{' && t.indexOf('"op"') >= 0);
+    if (!looksLike) return null;
+    // 排除工作台自己发送的消息（协议提示词中的示例块）被回显后误执行
+    for (var i = 0; i < ownSentTexts.length; i++) {
+      if (ownSentTexts[i].indexOf(t) >= 0) return null;
+    }
     try {
       var j = JSON.parse(t);
-      return (j && Array.isArray(j.ops)) ? j.ops : null;
-    } catch (e) { return null; }
+      return (j && Array.isArray(j.ops)) ? { code: code, ops: j.ops } : null;
+    } catch (e) {
+      return { code: code, bad: t.slice(0, 200), err: String(e.message || e).slice(0, 120) };
+    }
   }
   function scheduleScan() {
     clearTimeout(scanTimer);
@@ -657,42 +885,78 @@
   function scan() {
     var pres = Array.prototype.slice.call(document.querySelectorAll('pre'));
     if (!pres.length) return;
-    // 全量收集所有 ops 块（不限末尾连续：AI 在指令块后写说明文字也能被检测到）
-    var candidates = [];
+    // 全量收集：有效块 + 格式错误块（后者要反馈给 AI 修正，不能静默丢弃）
+    var candidates = [], bads = [];
     pres.forEach(function (pre) {
-      var ops = parseOpsBlock(pre);
-      if (ops) candidates.push({ pre: pre, ops: ops });
+      var c = classifyBlock(pre);
+      if (!c) return;
+      if (c.bad) {
+        if (seenEls.has(c.code)) return;
+        seenEls.add(c.code);
+        bads.push(c);
+        return;
+      }
+      candidates.push(c);
     });
+    if (bads.length && state.workMode) {
+      waitQuiet(1500, 300000, function () { reportParseErrors(bads); });
+    } else if (bads.length) {
+      log('err', '检测到 ' + bads.length + ' 个格式错误的指令块（未执行）');
+    }
     if (!candidates.length) return;
     var fresh = [];
     candidates.forEach(function (c, idx) {
-      var code = c.pre.querySelector('code') || c.pre;
       var raw = JSON.stringify(c.ops);
-      // 排除工作台自己发送的消息（协议提示词中的示例块）被回显后误执行
-      var codeText = (code.textContent || '').trim();
-      for (var i = 0; i < ownSentTexts.length; i++) {
-        if (ownSentTexts[i].indexOf(codeText) >= 0) {
-          seenEls.add(code);
-          return;
-        }
-      }
       var key = raw + '@' + idx;
-      if (!seenEls.has(code) && !seenKeys.has(key)) {
-        seenEls.add(code);
+      if (!seenEls.has(c.code) && !seenKeys.has(key)) {
+        seenEls.add(c.code);
         seenKeys.add(key);
         fresh.push(c);
       }
     });
+    if (seenKeys.size > 3000) seenKeys.clear(); // 防长会话无限增长
     if (!fresh.length) return;
+    agentRound = 0; // 发现新指令块，重置续行轮次（Agent 循环正常推进中）
     var ops = [];
     fresh.forEach(function (c) { c.ops.forEach(function (o) { ops.push(o); }); });
     if (state.workMode) {
       // 等页面静止（流式输出结束）再执行；超时放宽到 5 分钟，
       // 避免 AI 长时间生成时中途触发执行（此时输入框禁用、发送必失败）
-      waitQuiet(1500, 300000, function () { executeOps(ops); });
+      waitQuiet(1500, 300000, function () { enqueueExec(ops); });
     } else {
       logPending(ops);
     }
+  }
+  /* 执行队列：串行化，避免两批 waitQuiet 同时到期导致并发执行、结果交错 */
+  var execQueue = [];
+  var execBusy = false;
+  function enqueueExec(ops) {
+    execQueue.push(ops);
+    drainExec();
+  }
+  function drainExec() {
+    if (execBusy || !execQueue.length) return;
+    execBusy = true;
+    var ops = execQueue.shift();
+    executeOps(ops, function () {
+      execBusy = false;
+      drainExec();
+    });
+  }
+  // 指令块 JSON 解析失败：回传错误详情让 AI 修正重发（Agent 循环不中断）
+  function reportParseErrors(bads) {
+    var text = '【指令块解析失败】以下 ' + bads.length + ' 个 workspace 指令块 JSON 格式错误，未执行：\n' +
+      bads.map(function (b, i) {
+        return (i + 1) + '. 错误：' + b.err + '\n内容：' + b.bad;
+      }).join('\n') +
+      '\n请检查 JSON 语法（常见问题：尾逗号、未转义的引号、混入注释或多余文字），修正后重新输出完整的 ```workspace 指令块。';
+    log('err', '检测到 ' + bads.length + ' 个格式错误的指令块，已通知 AI 修正');
+    var tries = 0;
+    (function attempt() {
+      if (state.autoSend && sendMessage(text, '指令块解析失败')) return;
+      if (++tries < 3) setTimeout(attempt, 4000);
+      else logWithCopy(text);
+    })();
   }
   function markAllSeen() {
     Array.prototype.forEach.call(document.querySelectorAll('pre'), function (pre) {
@@ -707,7 +971,7 @@
     var b = mkBtn('手动执行');
     b.onclick = function () {
       try { item.removeChild(b); } catch (e) {}
-      executeOps(ops);
+      enqueueExec(ops);
     };
     item.appendChild(b);
   }
@@ -771,40 +1035,146 @@
     item.appendChild(okB);
     item.appendChild(noB);
   }
-  function executeOps(ops) {
-    if (!state.workspace) { log('err', '尚未选择工作目录，无法执行'); return; }
+  /* ---------- write/edit 覆盖前 diff 预览 ---------- */
+  // 前端模拟 edit 替换结果（与 Rust 端 replacen/replace 语义一致）
+  function applyEditSim(text, find, replace, all) {
+    return all ? text.split(find).join(replace) : text.replace(find, replace);
+  }
+  // 简单行级 diff：剥公共前后缀，中间段旧红新绿
+  function simpleDiff(oldT, newT) {
+    var a = String(oldT).split('\n');
+    var b = String(newT).split('\n');
+    var pre = 0;
+    while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+    var suf = 0;
+    while (suf < a.length - pre && suf < b.length - pre &&
+           a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+    return { del: a.slice(pre, a.length - suf), add: b.slice(pre, b.length - suf) };
+  }
+  // 需要预览则弹 diff 确认；返回 Promise<bool>（true=继续执行）
+  function maybePreview(op) {
+    if (!state.previewWrite) return Promise.resolve(true);
+    if (op.op !== 'write' && op.op !== 'edit') return Promise.resolve(true);
+    return ipc('fs_exec', { op: { op: 'read', path: op.path } }).then(function (r) {
+      var oldT = (r && r.text) || '';
+      var newT;
+      if (op.op === 'write') {
+        newT = op.content || '';
+      } else {
+        if (oldT.indexOf(op.find || '') < 0) return true; // 找不到目标，放行让真正执行报错
+        newT = applyEditSim(oldT, op.find, op.replace, !!op.all);
+      }
+      if (newT === oldT) return true; // 无实际变化
+      return confirmDiffUI(op, oldT, newT);
+    }, function () { return true; }); // 读失败（新文件等）直接执行
+  }
+  function confirmDiffUI(op, oldT, newT) {
+    return new Promise(function (resolve) {
+      var d = simpleDiff(oldT, newT);
+      var item = addLog('info', '📝 变更预览 ' + op.path +
+        '（-' + d.del.length + ' 行 / +' + d.add.length + ' 行）');
+      if (!item) { resolve(true); return; }
+      var MAXL = 80;
+      var box = document.createElement('div');
+      box.className = 'dsw-diff';
+      d.del.slice(0, MAXL).forEach(function (l) {
+        var s = document.createElement('span');
+        s.className = 'del';
+        s.textContent = '-' + l;
+        box.appendChild(s);
+      });
+      d.add.slice(0, MAXL).forEach(function (l) {
+        var s = document.createElement('span');
+        s.className = 'add';
+        s.textContent = '+' + l;
+        box.appendChild(s);
+      });
+      if (d.del.length > MAXL || d.add.length > MAXL) {
+        var c = document.createElement('span');
+        c.className = 'cut';
+        c.textContent = '…（变更行数过多，仅显示前 ' + MAXL + ' 行）';
+        box.appendChild(c);
+      }
+      if (!d.del.length && !d.add.length) {
+        var c2 = document.createElement('span');
+        c2.className = 'cut';
+        c2.textContent = '（无行级差异）';
+        box.appendChild(c2);
+      }
+      item.appendChild(box);
+      var okB = mkBtn('批准写入');
+      var noB = mkBtn('拒绝');
+      function cleanup() { try { item.removeChild(okB); item.removeChild(noB); } catch (e) {} }
+      okB.onclick = function () { cleanup(); resolve(true); };
+      noB.onclick = function () { cleanup(); resolve(false); };
+      item.appendChild(okB);
+      item.appendChild(noB);
+    });
+  }
+
+  function executeOps(ops, done) {
+    if (!state.workspace) {
+      log('err', '尚未选择工作目录，无法执行');
+      if (done) done();
+      return;
+    }
     log('info', '开始执行 ' + ops.length + ' 个操作…');
+    // 含 exec 时提供「中止」入口（taskkill 杀当前命令的整棵进程树）
+    var hasExec = ops.some(function (o) { return o.op === 'exec'; });
+    var abortItem = null;
+    if (hasExec) {
+      abortItem = addLog('info', '⏳ 执行中（可中止）');
+      if (abortItem) {
+        var ab = mkBtn('中止命令');
+        ab.onclick = function () {
+          ipc('abort_exec').then(
+            function (m) { log('info', '⏹ ' + m); },
+            function (e) { log('err', '中止失败：' + strErr(e)); }
+          );
+        };
+        abortItem.appendChild(ab);
+      }
+    }
     var results = [];
     var chain = Promise.resolve();
     ops.forEach(function (op) {
       chain = chain.then(function () {
-        var go = Promise.resolve(true);
-        if (((op.op === 'delete' || op.op === 'rename') && state.confirmDanger) ||
-            (op.op === 'exec' && state.confirmExec)) {
-          go = new Promise(function (resolve) { confirmDangerUI(describeOp(op), resolve); });
-        }
-        return go.then(function (yes) {
-          if (!yes) {
-            results.push({ op: op, ok: false, err: '用户取消了操作' });
-            log('info', '⏭ 已取消：' + describeOp(op));
+        return maybePreview(op).then(function (proceed) {
+          if (!proceed) {
+            results.push({ op: op, ok: false, err: '用户拒绝了变更（diff 预览）' });
+            log('info', '⏭ 已拒绝写入：' + describeOp(op));
             return;
           }
-          return invoke('fs_exec', { op: op }).then(
-            function (r) {
-              results.push({ op: op, ok: true, res: r });
-              log('ok', '✅ ' + describeOp(op) + ' — ' + describeOutcome(r));
-            },
-            function (err) {
-              results.push({ op: op, ok: false, err: strErr(err) });
-              log('err', '❌ ' + describeOp(op) + ' — ' + strErr(err));
+          var go = Promise.resolve(true);
+          if (((op.op === 'delete' || op.op === 'rename') && state.confirmDanger) ||
+              (op.op === 'exec' && state.confirmExec)) {
+            go = new Promise(function (resolve) { confirmDangerUI(describeOp(op), resolve); });
+          }
+          return go.then(function (yes) {
+            if (!yes) {
+              results.push({ op: op, ok: false, err: '用户取消了操作' });
+              log('info', '⏭ 已取消：' + describeOp(op));
+              return;
             }
-          );
+            return ipc('fs_exec', { op: op }).then(
+              function (r) {
+                results.push({ op: op, ok: true, res: r });
+                log('ok', '✅ ' + describeOp(op) + ' — ' + describeOutcome(r));
+              },
+              function (err) {
+                results.push({ op: op, ok: false, err: strErr(err) });
+                log('err', '❌ ' + describeOp(op) + ' — ' + strErr(err));
+              }
+            );
+          });
         });
       });
     });
     chain.then(function () {
+      if (abortItem) { try { abortItem.remove(); } catch (e) {} }
       reportResults(results);
       refreshTree();
+      if (done) done();
     });
   }
   function reportResults(results) {
@@ -846,7 +1216,16 @@
     var text = lines.join('\n');
     if (state.autoSend) {
       log('info', '执行完成，正在回传结果给 AI…');
-      sendMessage(text, '执行结果');
+      // 发送撞锁（sending 忙）时稍候重试，避免结果丢失
+      var tries = 0;
+      (function attempt() {
+        if (sendMessage(text, '执行结果')) {
+          startAwaitAI(); // 结果已发送，开始等待 AI 响应（驱动自动续行）
+          return;
+        }
+        if (++tries < 3) setTimeout(attempt, 4000);
+        else logWithCopy(text);
+      })();
     } else {
       log('info', '执行完成（自动回传已关闭）');
       logWithCopy(text);
@@ -869,7 +1248,7 @@
     loading.className = 'dsw-empty';
     loading.textContent = '加载中…';
     container.appendChild(loading);
-    invoke('fs_exec', { op: { op: 'list', path: rel || '.' } }).then(function (r) {
+    ipc('fs_exec', { op: { op: 'list', path: rel || '.' } }).then(function (r) {
       try { container.removeChild(loading); } catch (e) {}
       var entries = r.entries || [];
       entries.sort(function (a, b) { return (b.is_dir - a.is_dir) || a.name.localeCompare(b.name); });
@@ -914,7 +1293,7 @@
     renderDir(box, rel, depth + 1);
   }
   function previewFile(rel) {
-    invoke('fs_exec', { op: { op: 'read', path: rel } }).then(function (r) {
+    ipc('fs_exec', { op: { op: 'read', path: rel } }).then(function (r) {
       var body = (r.text || '');
       if (body.length > 1500) body = body.slice(0, 1500) + '\n…';
       log('info', '📖 ' + rel + '（' + fmtSize(r.size) + (r.truncated ? '，已截断' : '') + '）\n' + body);
@@ -955,11 +1334,13 @@
       (state.workMode ? '⏹ 停止工作模式' : '🤖 启用工作模式') + '</button>' +
       '<button class="dsw-btn" id="dsw-files-btn">📂 文件树</button>' +
       '<button class="dsw-btn" id="dsw-refresh" title="刷新文件树">⟳</button>' +
+      '<button class="dsw-btn" id="dsw-history" title="查看执行审计日志">🗂 历史</button>' +
       '</div>' +
       '<div class="dsw-toggles">' +
       '<label><input type="checkbox" id="dsw-auto"' + (state.autoSend ? ' checked' : '') + '>自动回传结果</label>' +
       '<label><input type="checkbox" id="dsw-confirm"' + (state.confirmDanger ? ' checked' : '') + '>删除前确认</label>' +
       '<label><input type="checkbox" id="dsw-confirm-exec"' + (state.confirmExec ? ' checked' : '') + '>命令前确认</label>' +
+      '<label><input type="checkbox" id="dsw-preview"' + (state.previewWrite ? ' checked' : '') + '>写入预览</label>' +
       '</div>' +
       '</div>' +
       '<div class="dsw-files" id="dsw-files"></div>' +
@@ -1041,6 +1422,7 @@
       if (state.workMode) {
         state.workMode = false;
         lsSet(LS.workMode, '0');
+        stopAwaitAI(); // 停止自动续行
         updateWorkBtn();
         log('info', '⏹ 工作模式已停止：AI 的新指令块将只记录，不再自动执行');
         return;
@@ -1049,16 +1431,29 @@
       if (!state.workspace) { log('err', '请先点击「选择」指定工作目录'); return; }
       state.workMode = true;
       lsSet(LS.workMode, '1');
+      agentRound = 0;
       updateWorkBtn();
-      log('ok', '🚀 工作模式已启用：AI 回复中的指令块将自动执行');
+      log('ok', '🚀 工作模式已启用：AI 回复中的指令块将自动执行，无指令块时自动续行');
       // 协议提示词发送失败不影响模式开启，提供重试入口
       if (!findChatInput()) {
         log('err', '未检测到聊天输入框：请登录并进入对话页面后，点下面的「重发协议提示」');
         addPromptRetry(state.workspace);
         return;
       }
-      var ok = sendMessage(buildPrompt(state.workspace), '工作模式提示');
-      if (!ok) addPromptRetry(state.workspace);
+      // 异步取环境信息（OS/已装工具）拼入提示词，取不到用基础版
+      ipc('env_info').then(function (env) {
+        if (sendMessage(buildPrompt(state.workspace, env), '工作模式提示')) {
+          startAwaitAI(); // 提示词已发送，开始等待 AI 响应
+        } else {
+          addPromptRetry(state.workspace);
+        }
+      }, function () {
+        if (sendMessage(buildPrompt(state.workspace, null), '工作模式提示')) {
+          startAwaitAI();
+        } else {
+          addPromptRetry(state.workspace);
+        }
+      });
     };
     function addPromptRetry(ws) {
       var item = addLog('info', '协议提示词未发送成功');
@@ -1066,7 +1461,11 @@
       var b = mkBtn('重发协议提示');
       b.onclick = function () {
         try { item.removeChild(b); } catch (e) {}
-        if (!sendMessage(buildPrompt(ws), '工作模式提示')) addPromptRetry(ws);
+        if (sendMessage(buildPrompt(ws), '工作模式提示')) {
+          startAwaitAI(); // 提示词重发成功，开始等待 AI 响应
+        } else {
+          addPromptRetry(ws);
+        }
       };
       item.appendChild(b);
     }
@@ -1087,6 +1486,7 @@
       if (filesBox.classList.contains('open')) refreshTree();
     };
     panel.querySelector('#dsw-refresh').onclick = function () { refreshTree(); };
+    panel.querySelector('#dsw-history').onclick = function () { showHistory(); };
     panel.querySelector('#dsw-auto').onchange = function (e) {
       state.autoSend = e.target.checked;
       lsSet(LS.auto, state.autoSend ? '1' : '0');
@@ -1098,6 +1498,10 @@
     panel.querySelector('#dsw-confirm-exec').onchange = function (e) {
       state.confirmExec = e.target.checked;
       lsSet(LS.confirmExec, state.confirmExec ? '1' : '0');
+    };
+    panel.querySelector('#dsw-preview').onchange = function (e) {
+      state.previewWrite = e.target.checked;
+      lsSet(LS.preview, state.previewWrite ? '1' : '0');
     };
 
     if (state.workspace) setWs(state.workspace);
@@ -1148,12 +1552,13 @@
   function init() {
     buildUI();
     startObserver();
+    installFetchHook(); // 安装网络拦截（override fetch），捕获 AI 流式响应
     setTimeout(detectDark, 800); // 页面样式就绪后先检测一次主题
 
     // 恢复上次的工作目录
     var saved = lsGet(LS.ws, '');
     if (saved) {
-      invoke('set_workspace', { path: saved }).then(function (p) {
+      ipc('set_workspace', { path: saved }).then(function (p) {
         setWs(p);
         log('ok', '已恢复工作目录：' + p);
         refreshTree();
@@ -1165,7 +1570,9 @@
 
     // 工作模式跨启动持久：上次开启则提示仍在运行
     if (state.workMode) {
-      log('ok', '🚀 工作模式运行中：AI 回复中的指令块将自动执行（点「停止工作模式」可关闭）');
+      log('ok', '🚀 工作模式运行中：AI 回复中的指令块将自动执行，无指令块时自动续行');
+      // 恢复续行等待：AI 可能正在生成，开始监控响应
+      if (findChatInput()) startAwaitAI();
     }
 
     /* ---------- @ 引用事件接线 ---------- */

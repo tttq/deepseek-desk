@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "允许 DeepSeek 远程页面通过系统默认浏览器打开外部链接",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://chat.deepseek.com", "https://chat.deepseek.com/*"]
+  },
+  "permissions": ["opener:default"]
+}

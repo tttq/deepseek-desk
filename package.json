@@ -1,0 +1,22 @@
+{
+  "name": "deepseek-desk",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "DeepSeek 桌面客户端（Tauri 封装）",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-opener": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "vite": "^6.0.3",
+    "typescript": "~5.6.2"
+  }
+}
